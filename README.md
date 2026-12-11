@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/chrisspankroy/token-launch-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/chrisspankroy/token-launch-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Launch Radar ranks the protocols whose token does not exist yet by what a launch would be worth: an OLS fit of the market's own mcap/TVL pricing of 119 token-bearing protocols, per-category offsets shrunk toward the market, growth and tenure adjustments — every constant fitted from the sealed snapshot at run time, no protocol name special-cased. Every ranked row carries an eight-step farm plan with costs and durations, and the page separates the pre-token board from the tokens that already trade.
+Launch Radar ranks the protocols whose token does not exist yet by what a launch would be worth: an OLS fit of the market's own mcap/TVL pricing of 119 token-bearing protocols, per-category offsets shrunk toward the market, growth and tenure adjustments — every constant fitted from the sealed snapshot at run time, no protocol name special-cased. Every ranked row carries a nine-step farm plan with costs, durations and the risks named, and the page separates the pre-token board from the tokens that already trade.
 
 ## Run it
 

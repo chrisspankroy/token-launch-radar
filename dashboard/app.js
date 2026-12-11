@@ -167,6 +167,7 @@
         <td class="r num ${pctClass(r.change_7d)}">${fmtPct(r.change_7d)}</td>
         <td class="r num">${fmtAge(r.age_days)}</td>
         <td class="r valuecell"><span class="bar" style="width:${barWidth(r.implied_value_usd)}"></span><span class="amt num">${fmtUsd(r.implied_value_usd)}</span></td>
+        <td class="r range">${fmtUsd(r.value_low_usd)}–${fmtUsd(r.value_high_usd)}</td>
         <td class="r num">${fmtMult(r.effective_multiple)}</td>
         <td class="c"><span class="badge ${r.confidence}">${r.confidence === "high" ? "high" : r.confidence === "medium" ? "med" : "low"}</span></td>
       </tr>`,
@@ -184,6 +185,7 @@
           ${headCell("change_7d", "7d", "r")}
           ${headCell("age_days", "Age", "r")}
           ${headCell("implied_value_usd", "Implied value", "r")}
+          <th class="r">Range 80%</th>
           ${headCell("effective_multiple", "×TVL", "r")}
           ${headCell("confidence", "Conf", "c")}
         </tr></thead>
@@ -326,7 +328,7 @@
             </div>
             <div class="card">
               <h3>Farm plan — ${esc(r.name)}</h3>
-              <p class="plan-summary">Capital ${fmtUsd(r.farm_capital_usd)} · hold ${r.farm_hold_days} days · ${r.chains.length ? esc(r.chains[0]) : "its main chain"} gas priced per step · eight steps, each with what it costs and how long it takes.</p>
+              <p class="plan-summary">Capital ${fmtUsd(r.farm_capital_usd)} · hold ${r.farm_hold_days} days · ≈${r.farm_actions} on-chain actions, gas ≈$${r.farm_gas_lo_usd}–$${r.farm_gas_hi_usd} on ${r.chains.length ? esc(r.chains[0]) : "its main chain"} · nine steps, each with what it costs and how long it takes.</p>
               <ol class="plan">
                 ${steps.map((s) => `<li><div class="txt">${esc(s.text)}${s.cost || s.time ? `<div class="meta">${s.cost ? `<span class="pill cost">${esc(s.cost)}</span>` : ""}${s.time ? `<span class="pill time">${esc(s.time)}</span>` : ""}</div>` : ""}</div></li>`).join("")}
               </ol>
