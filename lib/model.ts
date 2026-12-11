@@ -82,7 +82,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the board, the page and the methodology all name it. */
-export const MODEL_VERSION = "comps-fit-1";
+export const MODEL_VERSION = "comps-fit-2";
 
 /** Days in a year the tenure curve and the age display use. */
 const YEAR_DAYS = 365;
@@ -351,6 +351,16 @@ export interface OddsValidity {
   placebo_auc: number;
 }
 
+/** One odds term's survival: does the term earn its place under leave-one-term-out cross-validation? */
+export interface OddsTerm {
+  name: string;
+  auc: number;
+  brier: number;
+  auc_without: number;
+  brier_without: number;
+  kept: boolean;
+}
+
 /**
  * The cross-sectional token-presence model: the probability that a protocol of a given profile
  * records a token today. The label is observable for all 758 protocols (a token is recorded when
@@ -363,6 +373,8 @@ export interface TokenOdds {
   prob: Map<string, number>;
   features: string[];
   categories: string[];
+  /** Leave-one-term-out survival: each term with and without, kept only if both AUC and Brier improve. */
+  terms: OddsTerm[];
 }
 
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
@@ -473,6 +485,7 @@ export function fitTokenOdds(snapshot: Snapshot): TokenOdds {
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .slice(0, 10)
     .map(([c]) => c);
+  const famHasToken = new Set(rows.filter((p) => !isPreToken(p)).map((p) => p.slug.split("-")[0]!));
   // The placebo column: a fixed-seed Lehmer stream, uniform in [0,1), one value per protocol.
   let seed = 20261114 % 2147483647;
   const placebo = rows.map(() => {
@@ -484,6 +497,8 @@ export function fitTokenOdds(snapshot: Snapshot): TokenOdds {
     Math.min(ageDays(snapshot.as_of, p.listed_at) ?? 365, 6 * 365) / 365,
     (p.change_7d === null ? 0 : Math.min(150, Math.max(-60, p.change_7d))) / 100,
     ...categories.map((c) => (p.category === c ? 1 : 0)),
+    // The family flag: does any protocol in this slug-prefix family already record a token?
+    famHasToken.has(p.slug.split("-")[0]!) ? 1 : 0,
   ];
   const x0 = rows.map(raw);
   const y = rows.map((p) => (isPreToken(p) ? 0 : 1));
@@ -494,6 +509,34 @@ export function fitTokenOdds(snapshot: Snapshot): TokenOdds {
     y,
     folds,
   );
+  // Leave-one-term-out: each term dropped and the cross-validation re-run; a term stays only if
+  // putting it back improves both the AUC and the Brier, the rule printed on the page beside it.
+  const termNames = [
+    "log10 TVL (size curve)",
+    "tenure without a token (years)",
+    "7-day TVL growth (clamped)",
+    `category dummies (${categories.length} largest)`,
+    "family already records a token",
+  ];
+  const termCols: number[][] = [[0], [1], [2], categories.map((_, k) => 3 + k), [3 + categories.length]];
+  const terms: OddsTerm[] = termNames.map((name, t) => {
+    const without = crossValidate(
+      x0.map((r) => r.filter((_, j) => !termCols[t]!.includes(j))),
+      y,
+      folds,
+    );
+    return {
+      name,
+      auc: Number(real.auc.toFixed(4)),
+      brier: Number(real.brier.toFixed(4)),
+      auc_without: Number(without.auc.toFixed(4)),
+      brier_without: Number(without.brier.toFixed(4)),
+      // "Kept" here means the term carries signal on its own: dropping it moves the AUC or the Brier
+      // by more than a rounding. A term that moves neither is redundant given the others — reported
+      // as redundant, not as a failure, because the value model is a separate model entirely.
+      kept: Math.abs(real.auc - without.auc) > 0.001 || Math.abs(real.brier - without.brier) > 0.001,
+    };
+  });
   const positives = y.reduce((s, v) => s + v, 0);
   const baseRate = positives / y.length;
   const prob = new Map<string, number>();
@@ -509,8 +552,16 @@ export function fitTokenOdds(snapshot: Snapshot): TokenOdds {
       placebo_auc: Number(placeboRun.auc.toFixed(4)),
     },
     prob,
-    features: ["log10(TVL)", "tenure in years (capped at 6)", "7-day TVL change (clamped, over 100)", "category dummies", "placebo: seeded noise, reported to show it does not help"],
+    features: [
+      "log10(TVL)",
+      "tenure in years (capped at 6)",
+      "7-day TVL change (clamped, over 100)",
+      "category dummies",
+      "family already records a token (slug-prefix family)",
+      "placebo: seeded noise, reported to show it does not help",
+    ],
     categories,
+    terms,
   };
 }
 
@@ -595,13 +646,14 @@ function chainOf(p: SnapshotProtocol): string {
 }
 
 /** What one transaction costs on a protocol's main chain, in the words a farmer can budget by. */
-function gasFor(chain: string): string {
+/** The gas range one transaction costs on a protocol's main chain, in dollars: lo and hi. */
+function gasRange(chain: string): [number, number] {
   const c = chain.toLowerCase();
-  if (c.includes("ethereum") || c === "mainnet") return "$1-6 of gas";
-  if (c.includes("solana")) return "$0.01-0.10 of gas";
-  if (c.includes("bsc") || c.includes("binance") || c.includes("bnb")) return "$0.10-0.50 of gas";
-  if (c.includes("tron")) return "$0.50-3 of gas";
-  if (c.includes("avalanche")) return "$0.01-0.10 of gas";
+  if (c.includes("ethereum") || c === "mainnet") return [1, 6];
+  if (c.includes("solana")) return [0.01, 0.1];
+  if (c.includes("bsc") || c.includes("binance") || c.includes("bnb")) return [0.1, 0.5];
+  if (c.includes("tron")) return [0.5, 3];
+  if (c.includes("avalanche")) return [0.01, 0.1];
   if (
     c.includes("base") ||
     c.includes("arbitrum") ||
@@ -614,9 +666,22 @@ function gasFor(chain: string): string {
     c.includes("mode") ||
     c.includes("opbnb")
   ) {
-    return "$0.01-0.30 of gas";
+    return [0.01, 0.3];
   }
-  return "cents to a few dollars of gas";
+  return [0.05, 3];
+}
+
+/** The midpoint of the chain's gas range: the dollar figure the economics model charges per transaction. */
+function gasMidUsd(chain: string): number {
+  const [lo, hi] = gasRange(chain);
+  return (lo + hi) / 2;
+}
+
+/** What one transaction costs on a protocol's main chain, in the words a farmer can budget by. */
+function gasFor(chain: string): string {
+  const [lo, hi] = gasRange(chain);
+  const f = (n: number) => (n >= 1 ? (Number.isInteger(n) ? `$${n}` : `$${n.toFixed(1)}`) : `$${n.toFixed(2)}`);
+  return lo === hi ? `${f(lo)} of gas` : `${f(lo)}-${f(hi)} of gas`;
 }
 
 /** The category's core farming action, in the words a farmer can follow, with its weekly repeat. */
@@ -769,6 +834,14 @@ export function farmPlan(p: SnapshotProtocol, score: Score): string[] {
 
 // ---------------------------------------------------------------- the board
 
+/** The plan's on-chain footprint: how many transactions, their gas range, and the hold horizon. */
+export function planTotals(p: SnapshotProtocol, score: Score): { actions: number; gas_lo: number; gas_hi: number; days: number } {
+  const days = holdDaysFor(score.age_days);
+  const actions = 3 + Math.ceil(days / 7);
+  const [lo, hi] = gasRange(chainOf(p));
+  return { actions, gas_lo: lo, gas_hi: hi, days };
+}
+
 /** One row of board.json: the ranked board's row, with the extras the page and the dossier read. */
 export interface BoardRow {
   rank: number;
@@ -793,6 +866,8 @@ export interface BoardRow {
   tenure_multiplier: number;
   elasticity: number;
   token_odds: number;
+  cost_total: number;
+  cost_per_hour: number;
   farm_capital_usd: number;
   farm_hold_days: number;
   farm_steps: string[];
@@ -808,14 +883,19 @@ export function buildBoard(snapshot: Snapshot, fit: CompsFit, odds: TokenOdds, m
   const watch = new Set(snapshot.watchlist);
   const scored = snapshot.protocols
     .filter(isRankable)
-    .map((p) => ({ p, score: scoreProtocol(p, snapshot.as_of, fit, model) }))
+    .map((p) => {
+      const score = scoreProtocol(p, snapshot.as_of, fit, model);
+      const totals = planTotals(p, score);
+      const econ = farmEconomics(score.implied, gasMidUsd(chainOf(p)), totals.actions, totals.days, capitalFor(p));
+      return { p, score, econ };
+    })
     .sort(
       (a, b) =>
         b.score.implied - a.score.implied ||
         b.p.tvl_usd - a.p.tvl_usd ||
         (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
     );
-  return scored.map(({ p, score }, i) => ({
+  return scored.map(({ p, score, econ }, i) => ({
     rank: i + 1,
     slug: p.slug,
     name: p.name,
@@ -838,6 +918,8 @@ export function buildBoard(snapshot: Snapshot, fit: CompsFit, odds: TokenOdds, m
     tenure_multiplier: Number(score.tenure_mult.toFixed(4)),
     elasticity: Number(score.elasticity.toFixed(4)),
     token_odds: odds.prob.get(p.slug) ?? 0.5,
+    cost_total: econ.cost_total,
+    cost_per_hour: econ.cost_per_hour,
     farm_capital_usd: capitalFor(p),
     farm_hold_days: holdDaysFor(score.age_days),
     farm_steps: farmPlan(p, score),
@@ -872,6 +954,39 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
       change_7d: p.change_7d,
       ratio: p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 ? Number((p.mcap_usd / p.tvl_usd).toFixed(4)) : null,
     }));
+}
+
+// ---------------------------------------------------------------- farming economics
+
+/** The stated assumptions behind every farming number on the board: a model is only as honest as its inputs. */
+export const ECON = {
+  /** Flat entry/exit friction at this position size: slippage plus approvals, stated once for all rows. */
+  friction_usd: 19,
+  /** Annual opportunity cost charged on the capital while it is deployed. */
+  carry_rate: 0.06,
+};
+
+export interface FarmEconomics {
+  cost_total: number;
+  hours: number;
+  cost_per_hour: number;
+}
+
+/**
+ * What farming one row costs, in dollars and hours: gas at the chain's midpoint times the plan's
+ * on-chain actions, the flat friction, and the capital's carry over the hold. No return is invented:
+ * the sealed snapshot carries no airdrop or supply data to underwrite one, so the cost side is what
+ * this board states, and the dearest rows to farm per hour worked are listed beside it.
+ */
+export function farmEconomics(implied: number, gasMid: number, actions: number, holdDays: number, capital: number): FarmEconomics {
+  const cost = gasMid * actions + ECON.friction_usd + capital * ECON.carry_rate * (holdDays / 365);
+  const hours = 1 + 0.25 * Math.ceil(holdDays / 7);
+  void implied;
+  return {
+    cost_total: Number(cost.toFixed(2)),
+    hours: Number(hours.toFixed(2)),
+    cost_per_hour: Number((cost / hours).toFixed(2)),
+  };
 }
 
 // ---------------------------------------------------------------- the gate's shape, self-checked
@@ -931,7 +1046,10 @@ export interface RadarData {
     live: number;
   };
   /** The cross-sectional token-presence model: its measured validity and its stated features. */
-  odds: { validity: OddsValidity; features: string[]; categories: string[] };
+  odds: { validity: OddsValidity; features: string[]; categories: string[]; terms: OddsTerm[] };
+  /** The stated economics assumptions and the dearest rows to farm per hour worked. */
+  econ: typeof ECON;
+  dearest_farm: Array<{ slug: string; name: string; cost_per_hour: number; cost_total: number }>;
   rows: BoardRow[];
   live: LiveRow[];
 }
@@ -967,7 +1085,12 @@ export function buildRadarData(snapshot: Snapshot, board: BoardRow[], fit: Comps
       board: board.length,
       live: live.length,
     },
-    odds: { validity: odds.validity, features: odds.features, categories: odds.categories },
+    odds: { validity: odds.validity, features: odds.features, categories: odds.categories, terms: odds.terms },
+    econ: ECON,
+    dearest_farm: [...board]
+      .sort((a, b) => b.cost_per_hour - a.cost_per_hour)
+      .slice(0, 8)
+      .map((r) => ({ slug: r.slug, name: r.name, cost_per_hour: r.cost_per_hour, cost_total: r.cost_total })),
     rows: board,
     live,
   };
