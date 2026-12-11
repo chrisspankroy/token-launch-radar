@@ -17,6 +17,7 @@ import {
   buildRadarData,
   dataScript,
   fitComps,
+  fitTokenOdds,
   liveRows,
   parseSnapshot,
   validateBoard,
@@ -65,7 +66,8 @@ function main(): void {
 
   const snapshot: Snapshot = parseSnapshot(readFileSync(snapshotFile, "utf8"));
   const fit = fitComps(snapshot);
-  const board = buildBoard(snapshot, fit);
+  const odds = fitTokenOdds(snapshot);
+  const board = buildBoard(snapshot, fit, odds);
   const live = liveRows(snapshot);
 
   const issue = validateBoard(board, snapshot);
@@ -76,7 +78,7 @@ function main(): void {
 
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, "board.json"), `${JSON.stringify({ rows: board })}\n`);
-  writeFileSync(join(outDir, "data.js"), dataScript(buildRadarData(snapshot, board, fit, live)));
+  writeFileSync(join(outDir, "data.js"), dataScript(buildRadarData(snapshot, board, fit, live, odds)));
 
   copyTree(join(root, "dashboard"), join(outDir, "dashboard"));
   const shots = copyTree(join(root, "screenshots"), join(outDir, "screenshots"));
