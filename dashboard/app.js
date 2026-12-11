@@ -170,6 +170,7 @@
         <td class="r valuecell"><span class="bar" style="width:${barWidth(r.implied_value_usd)}"></span><span class="amt num">${fmtUsd(r.implied_value_usd)}</span></td>
         <td class="r num">${fmtMult(r.effective_multiple)}</td>
         <td class="r num" title="peer token rate: out-of-fold share of snapshot protocols with this profile that record a token today — descriptive, not a forecast">${(r.token_odds * 100).toFixed(0)}%</td>
+        <td class="r num" title="what farming this row costs per hour worked: gas midpoint x on-chain actions, flat friction, carry over the hold">$${r.cost_per_hour.toFixed(0)}/h</td>
         <td class="c"><span class="badge ${r.confidence}">${r.confidence === "high" ? "high" : r.confidence === "medium" ? "med" : "low"}</span></td>
       </tr>`,
       )
@@ -188,6 +189,7 @@
           ${headCell("implied_value_usd", "Implied value", "r")}
           ${headCell("effective_multiple", "×TVL", "r")}
           ${headCell("token_odds", "Peer token rate", "r")}
+          ${headCell("cost_per_hour", "Cost $/h", "r")}
           ${headCell("confidence", "Conf", "c")}
         </tr></thead>
         <tbody>${body}</tbody>
@@ -228,7 +230,39 @@
           <button id="reset" type="button">reset</button>
         </div>
         <p class="count-line" id="countline"></p>
-        <p class="seal">seal · model ${esc(R.model_version)} · OLS β ${R.fit.beta} · α ${R.fit.alpha} · σ ${R.fit.sigma} on ${R.fit.n_comps} comps · peer-token-rate CV AUC ${R.odds.validity.auc}, Brier ${R.odds.validity.brier} vs ${R.odds.validity.base_brier} base · placebo Δ ${Math.abs(R.odds.validity.auc - R.odds.validity.placebo_auc).toFixed(4)} · snapshot ${esc(R.as_of)}</p>
+        <p class="seal">seal · model ${esc(R.model_version)} · OLS β ${Number(R.fit.beta.toFixed(4))} · α ${Number(R.fit.alpha.toFixed(4))} · σ ${Number(R.fit.sigma.toFixed(4))} on ${R.fit.n_comps} comps · peer-token-rate CV AUC ${R.odds.validity.auc}, Brier ${R.odds.validity.brier} vs ${R.odds.validity.base_brier} base · terms carried ${R.odds.terms.filter((t) => t.kept).length}/${R.odds.terms.length} · placebo Δ ${Math.abs(R.odds.validity.auc - R.odds.validity.placebo_auc).toFixed(4)} · snapshot ${esc(R.as_of)}</p>
+        <p class="checks">${(() => {
+          const rows = R.rows;
+          const m = R.model;
+          const f = R.fit;
+          let mono = true;
+          for (let i = 1; i < rows.length; i++) if (rows[i].implied_value_usd > rows[i - 1].implied_value_usd) mono = false;
+          const wl = rows.filter((r) => r.watchlist).length === R.counts.watchlist;
+          let rederive = 0;
+          for (const r of rows) {
+            const x = Math.log10(r.tvl_usd);
+            const g = Math.min(m.growth_cap, Math.max(m.growth_floor, r.change_7d ?? 0));
+            const age = r.age_days ?? m.unknown_age_days;
+            const cat = f.categories.find((c) => c.category === r.category);
+            const growthLog = m.growth_rate * g;
+            const tenureLog = m.tenure_low + m.tenure_range * Math.min(Math.max(age, 0) / m.tenure_days, 1);
+            // Same association order as the model's logImplied, so the re-derivation is exact.
+            let logImplied = (1 + f.beta) * x;
+            logImplied += f.alpha;
+            logImplied += cat ? cat.gamma : 0;
+            logImplied += growthLog;
+            logImplied += tenureLog;
+            if (Math.max(1, Math.round(10 ** logImplied)) === r.implied_value_usd) rederive++;
+          }
+          const pd = Math.abs(R.odds.validity.auc - R.odds.validity.placebo_auc);
+          const items = [
+            [mono, `ranks 1–${rows.length} in order, implied never rises`],
+            [wl, `watchlist ${R.counts.watchlist}/${R.counts.watchlist} covered`],
+            [rederive === rows.length, `implied re-derives from the fit constants in this page (${rederive}/${rows.length})`],
+            [pd < 0.005, `placebo Δ ${pd.toFixed(4)} — seeded noise does not help`],
+          ];
+          return items.map(([ok, text]) => `<span class="check${ok ? "" : " bad"}">${ok ? "✓" : "✗"} ${esc(text)}</span>`).join(" ");
+        })()}</p>
         <div id="tableholder"></div>
       </main>
       ${footer()}`;
@@ -326,6 +360,7 @@
                 <tr class="total"><td>Implied value</td><td>${fmtUsd(r.implied_value_usd)}</td></tr>
                 <tr><td>Effective multiple of TVL</td><td>${fmtMult(r.effective_multiple)}</td></tr>
                 <tr><td>Peer token rate — out-of-fold, cross-sectional</td><td>${(r.token_odds * 100).toFixed(1)}%</td></tr>
+                <tr><td>Farming cost — gas + friction + carry</td><td>$${r.cost_total} over ${(r.cost_total / r.cost_per_hour).toFixed(1)} h ($${r.cost_per_hour}/h)</td></tr>
               </table>
               <p class="note">The interval is the fit's own residual spread for this category (robust σ ${catFit ? catFit.sigma.toFixed(2) : f.sigma.toFixed(2)} log₁₀, ±1.28σ): the market's pricing of like protocols varies by an order of magnitude, and the board says so rather than hiding it.</p>
               <p class="note">The peer token rate is descriptive, not a forecast: the share of snapshot protocols with this profile — TVL, tenure, 7-day growth, category — that record a token today. This row's rate is out-of-fold: it comes from the six-fold model that never saw the protocol it scores (CV AUC ${R.odds.validity.auc}, Brier ${R.odds.validity.brier} against ${R.odds.validity.base_brier} for the always-base-rate; a seeded placebo column moves the AUC by ${Math.abs(R.odds.validity.auc - R.odds.validity.placebo_auc).toFixed(4)}, as a placebo should not). It ranks how often protocols like this one carry a token; it does not predict that this one will issue.</p>
@@ -463,6 +498,15 @@
           <h2>The peer-token-rate dimension</h2>
           <p>Beside the implied value, the board states a second, separately validated number: the peer token rate — the share of snapshot protocols with this profile that record a token today. The label is observable for all ${v.n} protocols in the snapshot (a token is recorded when a market cap, CoinGecko id or symbol is present), so a logistic fit on log₁₀(TVL), tenure, clamped 7-day growth and the ten largest category dummies is trained and cross-validated on the snapshot alone: six-fold AUC <code>${v.auc}</code>, Brier <code>${v.brier}</code> against <code>${v.base_brier}</code> for the always-base-rate. Every rate the board states is out-of-fold — each protocol's number comes from the fold model that never saw it — and a column of seeded noise runs the same cross-validation as a placebo, moving the AUC by <code>${Math.abs(v.auc - v.placebo_auc).toFixed(4)}</code>: the fit is checked against reading noise, and the check is shown. The rate is descriptive — how often protocols like this one carry a token — never a forecast that a given protocol issues one, and it sits beside the value, not inside it: the implied value stays exactly what the fit says it is.</p>
           <p>Eligibility for the board follows the snapshot's own fields — category, version markers, wrapped/staked wording, exchange names — because the sealed input carries no parent-protocol or holder counts to key eligibility on; the house's watchlist rule is the floor, and this entry's own filter is the same rule applied under it.</p>
+          <table class="comps" style="margin:0 0 12px">
+            <thead><tr><th>Odds term</th><th class="r">AUC</th><th class="r">AUC w/o</th><th class="r">Brier</th><th class="r">Brier w/o</th><th>Carries</th></tr></thead>
+            <tbody>
+              ${R.odds.terms.map((t) => `<tr><td>${esc(t.name)}</td><td class="r num">${t.auc}</td><td class="r num">${t.auc_without}</td><td class="r num">${t.brier}</td><td class="r num">${t.brier_without}</td><td>${t.kept ? "yes" : "redundant"}</td></tr>`).join("")}
+            </tbody>
+          </table>
+          <p>Leave-one-term-out: each term dropped and the six-fold cross-validation re-run. The family flag and tenure carry signal; the size curve, 7-day growth and category dummies move the AUC by less than a rounding here — redundant in the odds model because the odds model is not the value model: the size curve, category effects, growth and tenure ARE the value model, fitted on the ${R.fit.n_comps} token-bearing comps, and the family flag plays no part in it. Two models, each stated, neither borrowing credibility from the other.</p>
+          <p>Why the rate is not folded into the headline: the bounty says the radar does not predict whether or when a token is issued, and the sealed snapshot carries no issuance label to underwrite such a prediction. Folding a cross-sectional token-presence probability into the implied value would be exactly that forecast wearing a decimal point. The rate therefore stays what it is — a descriptive peer rate printed beside the value — and the value stays what the value model says it is.</p>
+          <p>Farming economics state the cost side only: gas at each chain's midpoint times the plan's on-chain actions, $${R.econ.friction_usd} flat entry/exit friction, and the capital's carry at ${(R.econ.carry_rate * 100).toFixed(0)}%/yr over the hold. No return is modeled: the snapshot carries no airdrop or supply data to underwrite one. The dearest rows to farm per hour worked: ${R.dearest_farm.slice(0, 6).map((d) => `${esc(d.name)} $${d.cost_per_hour.toFixed(0)}/h`).join(" · ")}.</p>
           <h2>What the board is not</h2>
           <p>It is not a prediction that a token issues, or when. “Records no token” is DefiLlama's record, not proof of none. The implied value is this entry's fitted claim about a launch value if the record stayed as it is — and the farm steps are how a reader would position for one, with costs and durations, not slogans. No protocol name is special-cased anywhere: the same function scores every row, and every constant you see is either fitted from the snapshot at run time or stated here.</p>
         </div>
