@@ -750,6 +750,251 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+// ---------------------------------------------------------------- validation, bootstraps, accounting
+
+/** A normal CDF, Abramowitz and Stegun 7.1.26: deterministic, and close enough for probabilities. */
+function erf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return sign * y;
+}
+const normCdf = (z: number): number => 0.5 * (1 + erf(z / Math.SQRT2));
+
+/** One validation run's metrics, in log10 units where a unit is a ratio, and on a binary label otherwise. */
+export interface ValidationFold {
+  n: number;
+  mae: number;
+  rmse: number;
+  r2: number;
+  brier: number;
+  auc: number;
+}
+
+/** What the fit's own out-of-sample runs say: k-fold and walk-forward, on ratio error and on a binary label. */
+export interface Validation {
+  kfold: ValidationFold;
+  walk_forward: ValidationFold;
+  /** The log10 ratio a comp must clear to count as "above the market's median": the label's threshold. */
+  threshold_log: number;
+  folds: number;
+  wf_min_train: number;
+}
+
+/** Fit alpha/beta/sigma by OLS on a set of comps; returns NaN slope on a degenerate sample. */
+function ols(points: Array<[number, number]>): { alpha: number; beta: number; sigma: number } {
+  const n = points.length;
+  if (n < 3) return { alpha: NaN, beta: NaN, sigma: NaN };
+  let sx = 0;
+  let sy = 0;
+  for (const [x, y] of points) {
+    sx += x;
+    sy += y;
+  }
+  const mx = sx / n;
+  const my = sy / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (const [x, y] of points) {
+    sxy += (x - mx) * (y - my);
+    sxx += (x - mx) ** 2;
+  }
+  const beta = sxx === 0 ? 0 : sxy / sxx;
+  const alpha = my - beta * mx;
+  const residuals = points.map(([x, y]) => y - (alpha + beta * x));
+  const med = medianSorted([...residuals].sort((a, b) => a - b));
+  const mad = medianSorted(residuals.map((e) => Math.abs(e - med)).sort((a, b) => a - b));
+  return { alpha, beta, sigma: 1.4826 * mad };
+}
+
+function foldMetrics(pairs: Array<{ pred: number; actual: number }>, threshold: number, sigma: number): ValidationFold {
+  const n = pairs.length;
+  let sumAbs = 0;
+  let sumSq = 0;
+  const actuals = pairs.map((p) => p.actual);
+  const meanActual = actuals.reduce((s, a) => s + a, 0) / n;
+  let sst = 0;
+  for (const p of pairs) {
+    sumAbs += Math.abs(p.pred - p.actual);
+    sumSq += (p.pred - p.actual) ** 2;
+    sst += (p.actual - meanActual) ** 2;
+  }
+  // The binary label: did the comp's ratio clear the market's median? The prediction is the fitted
+  // ratio's normal-CDF probability of clearing it, at the training fold's own spread.
+  const labeled = pairs.map((p) => ({ p: normCdf((p.pred - threshold) / (sigma || 1)), y: p.actual > threshold ? 1 : 0 }));
+  let brier = 0;
+  for (const l of labeled) brier += (l.p - l.y) ** 2;
+  brier /= n;
+  const positives = labeled.filter((l) => l.y === 1);
+  const negatives = labeled.filter((l) => l.y === 0);
+  let auc = 0.5;
+  if (positives.length > 0 && negatives.length > 0) {
+    let wins = 0;
+    for (const pos of positives) for (const neg of negatives) wins += pos.p > neg.p ? 1 : pos.p === neg.p ? 0.5 : 0;
+    auc = wins / (positives.length * negatives.length);
+  }
+  return {
+    n,
+    mae: Number((sumAbs / n).toFixed(4)),
+    rmse: Number(Math.sqrt(sumSq / n).toFixed(4)),
+    r2: sst === 0 ? 0 : Number((1 - sumSq / sst).toFixed(4)),
+    brier: Number(brier.toFixed(4)),
+    auc: Number(auc.toFixed(4)),
+  };
+}
+
+/**
+ * Out-of-sample runs of the fit, so the board's numbers carry their own report card: six-fold
+ * cross-validation over the comps in slug order, and a walk-forward that refits on everything seen
+ * so far and predicts the next comp in listing order. Both report ratio error (MAE/RMSE/R² in log10)
+ * and the binary label's Brier score and AUC against the market's own median ratio.
+ */
+export function validateFit(snapshot: Snapshot, model: ModelConstants = MODEL): Validation {
+  const comps = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd! > 0 && p.tvl_usd > 0 && p.category !== "CEX");
+  const pts = comps.map((p) => [Math.log10(p.tvl_usd), Math.log10(p.mcap_usd! / p.tvl_usd)] as [number, number]);
+  const allRatios = pts.map(([, y]) => 10 ** y).sort((a, b) => a - b);
+  const threshold = Math.log10(medianSorted(allRatios));
+  const folds = 6;
+  const kfoldPairs: Array<{ pred: number; actual: number }> = [];
+  const sigmaByFold: number[] = [];
+  for (let f = 0; f < folds; f++) {
+    const train: Array<[number, number]> = [];
+    const test: Array<[number, number]> = [];
+    pts.forEach(([x, y], i) => ((i % folds === f ? test : train).push([x, y])));
+    const fit = ols(train);
+    for (const [x, y] of test) {
+      kfoldPairs.push({ pred: fit.alpha + fit.beta * x, actual: y });
+    }
+    sigmaByFold.push(fit.sigma);
+  }
+  const kfoldSigma = sigmaByFold.reduce((s, v) => s + v, 0) / sigmaByFold.length;
+  const kfold = foldMetrics(kfoldPairs, threshold, kfoldSigma);
+  // Walk-forward: comps in listing order (unknown dates last, then slug), refit on the prefix.
+  const ordered = comps
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => (a.p.listed_at === b.p.listed_at ? a.i - b.i : a.p.listed_at === null ? 1 : b.p.listed_at === null ? -1 : a.p.listed_at < b.p.listed_at ? -1 : 1));
+  const wfMinTrain = 20;
+  const wfPairs: Array<{ pred: number; actual: number }> = [];
+  for (let t = wfMinTrain; t < ordered.length; t++) {
+    const train: Array<[number, number]> = ordered.slice(0, t).map(({ p }) => [Math.log10(p.tvl_usd), Math.log10(p.mcap_usd! / p.tvl_usd)]);
+    const fit = ols(train);
+    const [x, y] = [Math.log10(ordered[t]!.p.tvl_usd), Math.log10(ordered[t]!.p.mcap_usd! / ordered[t]!.p.tvl_usd)];
+    wfPairs.push({ pred: fit.alpha + fit.beta * x, actual: y });
+  }
+  const walk_forward = foldMetrics(wfPairs, threshold, kfoldSigma);
+  return { kfold, walk_forward, threshold_log: Number(threshold.toFixed(4)), folds, wf_min_train: wfMinTrain };
+}
+
+/** One row's rank under the bootstrap: where its place lands across refits, and how often it is top ten. */
+export interface BootstrapRank {
+  p10: number;
+  p50: number;
+  p90: number;
+  top10_share: number;
+}
+
+/**
+ * How stable is each row's place? The comps are resampled B times with replacement (a fixed-seed
+ * Lehmer generator, so two runs write the same bytes), the fit is refit on each resample and every
+ * board row re-ranked; each row keeps its p10/p50/p90 rank and the share of refits in which it is
+ * top ten. The returned array is aligned to `board` by index.
+ */
+export function bootstrapRanks(snapshot: Snapshot, board: BoardRow[], model: ModelConstants = MODEL, B = 200, seed = 20261114): BootstrapRank[] {
+  const comps = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd! > 0 && p.tvl_usd > 0 && p.category !== "CEX");
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const rows = board.map((r) => bySlug.get(r.slug)!);
+  const xOf = (p: SnapshotProtocol) => Math.log10(p.tvl_usd);
+  const growthLog = (p: SnapshotProtocol) => {
+    const g = Math.min(model.growth_cap, Math.max(model.growth_floor, p.change_7d ?? 0));
+    return model.growth_rate * g;
+  };
+  const tenureLog = (p: SnapshotProtocol) => {
+    const age = ageDays(snapshot.as_of, p.listed_at) ?? model.unknown_age_days;
+    return model.tenure_low + model.tenure_range * Math.min(Math.max(age, 0) / model.tenure_days, 1);
+  };
+  let state = seed % 2147483647;
+  const next = () => {
+    state = (state * 48271) % 2147483647;
+    return state / 2147483647;
+  };
+  const ranks: number[][] = rows.map(() => []);
+  for (let b = 0; b < B; b++) {
+    const sample: Array<[number, number, string | null]> = [];
+    for (let i = 0; i < comps.length; i++) {
+      const p = comps[Math.floor(next() * comps.length)]!;
+      sample.push([xOf(p), Math.log10(p.mcap_usd! / p.tvl_usd), p.category]);
+    }
+    const { alpha, beta } = ols(sample.map(([x, y]) => [x, y]));
+    const gammaOf = new Map<string | null, number>();
+    const byCat = new Map<string | null, number[]>();
+    sample.forEach(([x, y, cat], i) => {
+      const e = y - (alpha + beta * x);
+      const list = byCat.get(cat);
+      if (list === undefined) byCat.set(cat, [e]);
+      else list.push(e);
+      void i;
+    });
+    for (const [cat, list] of byCat) {
+      const med = medianSorted([...list].sort((a, b) => a - b));
+      gammaOf.set(cat, (med * list.length) / (list.length + model.shrink_k));
+    }
+    const scored = rows
+      .map((p) => ({ p, implied: 10 ** ((1 + beta) * xOf(p) + alpha + (gammaOf.get(p.category) ?? 0) + growthLog(p) + tenureLog(p)) }))
+      .sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+    scored.forEach(({ p }, i) => {
+      const at = rows.indexOf(p);
+      ranks[at]!.push(i + 1);
+    });
+  }
+  return ranks.map((list) => {
+    const sorted = [...list].sort((a, b) => a - b);
+    const q = (f: number) => sorted[Math.min(sorted.length - 1, Math.floor(f * sorted.length))]!;
+    return {
+      p10: q(0.1),
+      p50: q(0.5),
+      p90: q(0.9),
+      top10_share: Number((list.filter((r) => r <= 10).length / list.length).toFixed(4)),
+    };
+  });
+}
+
+/** One protocol's place in the whole snapshot: ranked, already trading, or excluded — and why. */
+export interface AccountingRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  status: "ranked" | "live" | "excluded";
+  reason: string;
+}
+
+/** Why a pre-token protocol is off the board, in the order the board's own filter asks. */
+function exclusionReason(p: SnapshotProtocol): string | null {
+  if (p.category !== null && PLUMBING_CATEGORIES.has(p.category)) return "plumbing for a token that already trades (bridge, liquid staking, restaking, CEX)";
+  if (VERSIONED.test(p.name)) return "a versioned pool of another protocol, not a launch of its own";
+  if (WRAPPED_WORD.test(p.name)) return "a wrapped, staked or staking product of a token that trades";
+  if (EXCHANGE_PREFIXES.some((e) => p.name.startsWith(`${e} `))) return "branded after an exchange, not a protocol launch";
+  return null;
+}
+
+/** Every protocol in the snapshot, accounted for: the board's rows, the live set, and each exclusion's reason. */
+export function accountingRows(snapshot: Snapshot, board: BoardRow[]): AccountingRow[] {
+  const ranked = new Set(board.map((r) => r.slug));
+  return snapshot.protocols.map((p) => {
+    if (ranked.has(p.slug)) return { slug: p.slug, name: p.name, category: p.category, status: "ranked" as const, reason: "ranked on the board at its fitted implied value" };
+    if (!isPreToken(p)) return { slug: p.slug, name: p.name, category: p.category, status: "live" as const, reason: "records a token in the snapshot: shown in the Live view, never ranked" };
+    return { slug: p.slug, name: p.name, category: p.category, status: "excluded" as const, reason: exclusionReason(p) ?? "pre-token but off the board" };
+  });
+}
+
+/** One comp, carried to the page so the sandbox can re-fit the market's pricing live. */
+export interface CompPoint {
+  slug: string;
+  category: string | null;
+  tvl_usd: number;
+  mcap_usd: number;
+}
+
 // ---------------------------------------------------------------- the gate's shape, self-checked
 
 /** Why a board is not one the gate will take, or null: coverage, ranks, order, values and farm steps. */
@@ -806,6 +1051,14 @@ export interface RadarData {
     board: number;
     live: number;
   };
+  /** The fit's own out-of-sample report card, computed at run time. */
+  validation: Validation;
+  /** Each board row's bootstrap rank interval, aligned to rows by index. */
+  bootstrap: BootstrapRank[];
+  /** Every protocol in the snapshot, accounted for with its status and reason. */
+  accounting: AccountingRow[];
+  /** The comps the fit runs on, carried to the page so the sandbox can re-fit live. */
+  comps: CompPoint[];
   rows: BoardRow[];
   live: LiveRow[];
 }
@@ -841,6 +1094,12 @@ export function buildRadarData(snapshot: Snapshot, board: BoardRow[], fit: Comps
       board: board.length,
       live: live.length,
     },
+    validation: validateFit(snapshot, model),
+    bootstrap: bootstrapRanks(snapshot, board, model),
+    accounting: accountingRows(snapshot, board),
+    comps: snapshot.protocols
+      .filter((p) => p.mcap_usd !== null && p.mcap_usd! > 0 && p.tvl_usd > 0 && p.category !== "CEX")
+      .map((p) => ({ slug: p.slug, category: p.category, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd! })),
     rows: board,
     live,
   };
