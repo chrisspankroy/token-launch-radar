@@ -60,7 +60,7 @@ nav.tabs a.on { background: var(--ink); border-color: var(--ink); color: var(--p
 
 /* ---------------------------------------------------------------- stats strip */
 
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: calc(var(--sp) * 3); margin-bottom: calc(var(--sp) * 4); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: calc(var(--sp) * 3); margin-bottom: calc(var(--sp) * 4); }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: calc(var(--sp) * 3); }
 .stat .k { font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); margin-bottom: var(--sp); }
 .stat .v { font-size: 19px; font-weight: 650; }
@@ -95,12 +95,12 @@ table { border-collapse: collapse; width: 100%; font-size: 13px; }
 thead th {
   position: sticky; top: 0; background: var(--panel); z-index: 2;
   text-align: left; font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted);
-  font-weight: 600; padding: calc(var(--sp) * 2.5) calc(var(--sp) * 2); border-bottom: 1.5px solid var(--ink); white-space: nowrap;
+  font-weight: 600; padding: calc(var(--sp) * 2.5) calc(var(--sp) * 1.5); border-bottom: 1.5px solid var(--ink); white-space: nowrap;
 }
 thead th.sortable { cursor: pointer; user-select: none; }
 thead th.sortable:hover { color: var(--ink); }
 thead th .arrow { color: var(--accent); font-size: 10px; }
-tbody td { padding: calc(var(--sp) * 2) calc(var(--sp) * 2); border-bottom: 1px solid var(--line-soft); vertical-align: middle; white-space: nowrap; }
+tbody td { padding: calc(var(--sp) * 2) calc(var(--sp) * 1.5); border-bottom: 1px solid var(--line-soft); vertical-align: middle; white-space: nowrap; }
 tbody tr:hover { background: #f3efe4; }
 tbody tr:last-child td { border-bottom: none; }
 td.r, th.r { text-align: right; }
@@ -109,6 +109,7 @@ td.c, th.c { text-align: center; }
 .rank { color: var(--faint); font-size: 12px; }
 .pname { font-weight: 600; color: var(--ink); }
 .pname a { color: inherit; }
+.psub { font-size: 11px; color: var(--muted); font-weight: 400; margin-top: 1px; }
 .star { color: var(--gold); margin-left: 6px; }
 .cat { color: var(--muted); font-size: 12px; }
 .chainpill { display: inline-block; font-size: 11px; border: 1px solid var(--line); color: var(--muted); border-radius: 4px; padding: 0 5px; margin-right: 3px; background: var(--paper); }
@@ -193,3 +194,20 @@ footer { margin-top: calc(var(--sp) * 10); padding-top: calc(var(--sp) * 4); bor
   .facts { grid-template-columns: repeat(2, 1fr); }
   .kv { grid-template-columns: 1fr; }
 }
+.board-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: calc(var(--sp) * 4); align-items: start; }
+@media (max-width: 1100px) { .board-grid { grid-template-columns: 1fr; } .rail { position: static; } }
+.rail { position: sticky; top: calc(var(--sp) * 2); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: calc(var(--sp) * 3); }
+.rail h3 { margin: calc(var(--sp) * 3) 0 calc(var(--sp)); font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted); }
+.rail h3:first-child { margin-top: 0; }
+.rail-sub { font-size: 12px; color: var(--muted); margin: 0 0 calc(var(--sp) * 2); }
+.rail-note { font-size: 11.5px; color: var(--muted); }
+.rail-steps { margin: 0 0 calc(var(--sp) * 2); padding-left: 18px; font-size: 12px; }
+.rail-steps li { margin-bottom: 6px; }
+.chip-btn { font: inherit; font-size: 11.5px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+.chip-btn.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.acct { font-size: 11.5px; color: var(--muted); margin: 0 0 calc(var(--sp) * 2); }
+.acctbar { display: inline-flex; width: 120px; height: 8px; border-radius: 4px; overflow: hidden; vertical-align: middle; margin-right: 6px; border: 1px solid var(--line); }
+.acctbar i { display: block; height: 100%; }
+.acctbar .a { background: var(--accent); }
+.acctbar .b { background: var(--teal); }
+.acctbar .c { background: var(--line); }

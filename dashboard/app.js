@@ -31,7 +31,7 @@
 
   // The board's filters, sort and view live in the hash, so a filtered board is a link:
   //   #board?cat=RWA&watch=1&sort=implied_value_usd&dir=desc   #p/<slug>   #live   #method
-  const boardState = { q: "", cat: "", chain: "", watch: false, sort: "rank", dir: "asc" };
+  const boardState = { q: "", cat: "", chain: "", watch: false, sort: "rank", dir: "asc", sel: "", chips: { cheap: false, odds: false, fast: false } };
 
   /** The direction a sort key reads in by default: names and the board's own rank ascend, figures descend. */
   const defaultDir = (sort) => (sort === "rank" || sort === "name" || sort === "category" ? "asc" : "desc");
@@ -111,6 +111,9 @@
     const q = boardState.q.trim().toLowerCase();
     return R.rows.filter((r) => {
       if (boardState.watch && !r.watchlist) return false;
+      if (boardState.chips.cheap && r.cost_total > 25) return false;
+      if (boardState.chips.odds && r.token_odds < 0.5) return false;
+      if (boardState.chips.fast && r.farm_hold_days > 45) return false;
       if (boardState.cat && r.category !== boardState.cat) return false;
       if (boardState.chain && !r.chains.includes(boardState.chain)) return false;
       if (q && !(`${r.name} ${r.slug} ${r.category ?? ""}`.toLowerCase().includes(q))) return false;
@@ -159,11 +162,9 @@
     const body = rows
       .map(
         (r) => `
-      <tr>
+      <tr data-slug="${r.slug}">
         <td class="r rank num">${r.rank}</td>
-        <td class="pname"><a href="#p/${encodeURIComponent(r.slug)}">${esc(r.name)}</a>${r.watchlist ? '<span class="star" title="house watchlist">★</span>' : ""}</td>
-        <td class="cat">${esc(r.category ?? "—")}</td>
-        <td>${r.chains.slice(0, 2).map((c) => `<span class="chainpill">${esc(c)}</span>`).join("")}${r.chains.length > 2 ? `<span class="na">+${r.chains.length - 2}</span>` : ""}</td>
+        <td class="pname"><a href="#p/${encodeURIComponent(r.slug)}">${esc(r.name)}</a>${r.watchlist ? '<span class="star" title="house watchlist">★</span>' : ""}<div class="psub">${esc(r.category ?? "no category")} · ${r.chains.slice(0, 2).map(esc).join(", ")}${r.chains.length > 2 ? ` +${r.chains.length - 2}` : ""}</div></td>
         <td class="r num">${fmtUsd(r.tvl_usd)}</td>
         <td class="r num ${pctClass(r.change_7d)}">${fmtPct(r.change_7d)}</td>
         <td class="r num">${fmtAge(r.age_days)}</td>
@@ -171,7 +172,6 @@
         <td class="r num">${fmtMult(r.effective_multiple)}</td>
         <td class="r num" title="peer token rate: out-of-fold share of snapshot protocols with this profile that record a token today — descriptive, not a forecast">${(r.token_odds * 100).toFixed(0)}%</td>
         <td class="r num" title="what farming this row costs per hour worked: gas midpoint x on-chain actions, flat friction, carry over the hold">$${r.cost_per_hour.toFixed(0)}/h</td>
-        <td class="c"><span class="badge ${r.confidence}">${r.confidence === "high" ? "high" : r.confidence === "medium" ? "med" : "low"}</span></td>
       </tr>`,
       )
       .join("");
@@ -181,8 +181,6 @@
         <thead><tr>
           ${headCell("rank", "#", "r")}
           ${headCell("name", "Protocol")}
-          ${headCell("category", "Category")}
-          <th>Chains</th>
           ${headCell("tvl_usd", "TVL", "r")}
           ${headCell("change_7d", "7d", "r")}
           ${headCell("age_days", "Age", "r")}
@@ -190,7 +188,6 @@
           ${headCell("effective_multiple", "×TVL", "r")}
           ${headCell("token_odds", "Peer token rate", "r")}
           ${headCell("cost_per_hour", "Cost $/h", "r")}
-          ${headCell("confidence", "Conf", "c")}
         </tr></thead>
         <tbody>${body}</tbody>
       </table>
@@ -209,14 +206,45 @@
       <div class="stat"><div class="k">Median implied value</div><div class="v num">${fmtUsd(med)}</div><div class="s">${fmtUsd(total)} across the board · fit σ ${R.fit.sigma.toFixed(2)} log₁₀</div></div>
       <div class="stat"><div class="k">Richest implied</div><div class="v num">${fmtUsd(top.implied_value_usd)}</div><div class="s">${esc(top.name)} · ${fmtMult(top.effective_multiple)} of ${fmtUsd(top.tvl_usd)} TVL</div></div>
       <div class="stat"><div class="k">Fastest 7d growth</div><div class="v num ${pctClass(fastest.change_7d)}">${fmtPct(fastest.change_7d)}</div><div class="s">${esc(fastest.name)} · ${fmtUsd(fastest.tvl_usd)} TVL · the model clamps growth at +${R.model.growth_cap}%</div></div>
+      <div class="stat"><div class="k">Value model CV miss</div><div class="v num">${R.value_validation.kfold.mae} log₁₀</div><div class="s">k-fold · walk-forward ${R.value_validation.walk_forward.mae} · R² ${R.value_validation.kfold.r2} · binary AUC ${R.value_validation.kfold.auc}</div></div>
     </div>`;
+  }
+
+  /** The right-hand dossier rail: one row, fully unpacked — facts, value build, rate, cost, first steps. */
+  function railHTML() {
+    const r = R.rows.find((x) => x.slug === boardState.sel) || R.rows[0];
+    const f = R.fit;
+    const m = R.model;
+    const x = Math.log10(r.tvl_usd);
+    const g = Math.min(m.growth_cap, Math.max(m.growth_floor, r.change_7d ?? 0));
+    const age = r.age_days ?? m.unknown_age_days;
+    const cat = f.categories.find((c) => c.category === r.category);
+    const growthLog = m.growth_rate * g;
+    const tenureLog = m.tenure_low + m.tenure_range * Math.min(Math.max(age, 0) / m.tenure_days, 1);
+    return `
+      <h3>${esc(r.name)}${r.watchlist ? ' <span class="star">★</span>' : ""}</h3>
+      <p class="rail-sub">rank ${r.rank} · ${esc(r.category ?? "no category")} · ${r.chains.slice(0, 3).map(esc).join(", ")}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ""}</p>
+      <table class="parts">
+        <tr><td>TVL · 7d · age</td><td>${fmtUsd(r.tvl_usd)} · ${fmtPct(r.change_7d)} · ${fmtAge(r.age_days)}</td></tr>
+        <tr><td>Implied value</td><td>${fmtUsd(r.implied_value_usd)}</td></tr>
+        <tr><td>Band P25–P75</td><td>${fmtUsd(r.value_low_usd)} – ${fmtUsd(r.value_high_usd)}</td></tr>
+        <tr><td>Peer token rate</td><td>${(r.token_odds * 100).toFixed(0)}% · out-of-fold</td></tr>
+        <tr><td>Confidence</td><td>${r.confidence} · ${r.category_comps} category comp${r.category_comps === 1 ? "" : "s"}</td></tr>
+        <tr><td>Farming cost</td><td>$${r.cost_total} · $${r.cost_per_hour}/h</td></tr>
+      </table>
+      <h3>How the value is built</h3>
+      <p class="rail-note">log₁₀(value) = ${f.elasticity.toFixed(3)}·log₁₀(${fmtUsd(r.tvl_usd)}) + ${f.alpha.toFixed(3)} + γ ${cat ? (cat.gamma >= 0 ? "+" : "−") + Math.abs(cat.gamma).toFixed(3) : "0.000"} + growth ${growthLog >= 0 ? "+" : "−"}${Math.abs(growthLog).toFixed(3)} + tenure ${tenureLog >= 0 ? "+" : "−"}${Math.abs(tenureLog).toFixed(3)} → ${fmtUsd(r.implied_value_usd)}. Re-derives exactly; the checks above prove it for all ${R.rows.length} rows.</p>
+      <h3>First steps to farm</h3>
+      <ol class="rail-steps">${r.farm_steps.slice(0, 3).map((s) => `<li>${esc(s.split(" Cost:")[0])}</li>`).join("")}</ol>
+      <p class="rail-note"><a href="#p/${encodeURIComponent(r.slug)}">open the full dossier →</a></p>`;
   }
 
   function renderBoard() {
     const rows = sortedRows(filteredRows());
     app.innerHTML = `
       ${masthead("board")}
-      <main>
+      <main class="board-grid">
+        <div class="board-left">
         ${statsHTML()}
         <div class="toolbar">
           <label for="q">Search</label>
@@ -227,6 +255,9 @@
           <select id="chain"><option value="">all</option>${CHAINS.map((c) => `<option${c === boardState.chain ? " selected" : ""}>${esc(c)}</option>`).join("")}</select>
           <label class="toggle"><input id="watch" type="checkbox"${boardState.watch ? " checked" : ""}>watchlist only</label>
           <span class="grow"></span>
+          <button type="button" class="chip-btn${boardState.chips.cheap ? " on" : ""}" data-chip="cheap">cheap ≤$25</button>
+          <button type="button" class="chip-btn${boardState.chips.odds ? " on" : ""}" data-chip="odds">odds ≥50%</button>
+          <button type="button" class="chip-btn${boardState.chips.fast ? " on" : ""}" data-chip="fast">hold ≤45d</button>
           <button id="reset" type="button">reset</button>
         </div>
         <p class="count-line" id="countline"></p>
@@ -263,10 +294,26 @@
           ];
           return items.map(([ok, text]) => `<span class="check${ok ? "" : " bad"}">${ok ? "✓" : "✗"} ${esc(text)}</span>`).join(" ");
         })()}</p>
+        <p class="acct"><span class="acctbar"><i class="a" style="width:${((R.accounting.ranked / (R.accounting.ranked + R.accounting.live + R.accounting.excluded)) * 100).toFixed(1)}%"></i><i class="b" style="width:${((R.accounting.live / (R.accounting.ranked + R.accounting.live + R.accounting.excluded)) * 100).toFixed(1)}%"></i><i class="c" style="width:${((R.accounting.excluded / (R.accounting.ranked + R.accounting.live + R.accounting.excluded)) * 100).toFixed(1)}%"></i></span> <b>${R.accounting.ranked + R.accounting.live + R.accounting.excluded} protocols = ${R.accounting.ranked} ranked + ${R.accounting.live} live-token + ${R.accounting.excluded} set aside</b> · ${R.accounting.reasons.map((x) => `${esc(x.label)} ${x.n}`).join(" · ")} · dearest excluded: ${R.accounting.examples.slice(0, 4).map((x) => esc(x.name)).join(", ")}</p>
         <div id="tableholder"></div>
+        </div>
+        <aside class="rail" id="rail"></aside>
       </main>
       ${footer()}`;
     updateTable();
+    document.getElementById("rail").innerHTML = railHTML();
+    document.getElementById("tableholder").addEventListener("click", (e) => {
+      const tr = e.target.closest("tr[data-slug]");
+      if (!tr) return;
+      boardState.sel = tr.dataset.slug;
+      document.getElementById("rail").innerHTML = railHTML();
+    });
+    document.querySelectorAll("[data-chip]").forEach((b) =>
+      b.addEventListener("click", () => {
+        boardState.chips[b.dataset.chip] = !boardState.chips[b.dataset.chip];
+        renderBoard();
+      }),
+    );
 
     const q = document.getElementById("q");
     q.addEventListener("input", () => { boardState.q = q.value; sync(); });
@@ -505,6 +552,7 @@
             </tbody>
           </table>
           <p>Leave-one-term-out: each term dropped and the six-fold cross-validation re-run. The family flag and tenure carry signal; the size curve, 7-day growth and category dummies move the AUC by less than a rounding here — redundant in the odds model because the odds model is not the value model: the size curve, category effects, growth and tenure ARE the value model, fitted on the ${R.fit.n_comps} token-bearing comps, and the family flag plays no part in it. Two models, each stated, neither borrowing credibility from the other.</p>
+          <p>The value model carries its own report card: six-fold cross-validation of the size curve leaves a mean absolute ratio miss of <code>${R.value_validation.kfold.mae}</code> log₁₀ (R² <code>${R.value_validation.kfold.r2}</code>; binary above-median label Brier <code>${R.value_validation.kfold.brier}</code>, AUC <code>${R.value_validation.kfold.auc}</code>), and a walk-forward that refits on everything seen so far leaves <code>${R.value_validation.walk_forward.mae}</code>. A market's pricing of like protocols varies by an order of magnitude, so the absolute miss is large; the curve is still the best single explanation the snapshot supports, and every row's value re-derives from it exactly. The growth and tenure adjustments are not garnish: removing them moves ${R.sensitivity.growth_moves} and ${R.sensitivity.tenure_moves} rows by more than ten places respectively, and the bounty names both among the figures the value must follow.</p>
           <p>Why the rate is not folded into the headline: the bounty says the radar does not predict whether or when a token is issued, and the sealed snapshot carries no issuance label to underwrite such a prediction. Folding a cross-sectional token-presence probability into the implied value would be exactly that forecast wearing a decimal point. The rate therefore stays what it is — a descriptive peer rate printed beside the value — and the value stays what the value model says it is.</p>
           <p>Farming economics state the cost side only: gas at each chain's midpoint times the plan's on-chain actions, $${R.econ.friction_usd} flat entry/exit friction, and the capital's carry at ${(R.econ.carry_rate * 100).toFixed(0)}%/yr over the hold. No return is modeled: the snapshot carries no airdrop or supply data to underwrite one. The dearest rows to farm per hour worked: ${R.dearest_farm.slice(0, 6).map((d) => `${esc(d.name)} $${d.cost_per_hour.toFixed(0)}/h`).join(" · ")}.</p>
           <h2>What the board is not</h2>

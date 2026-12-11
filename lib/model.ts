@@ -956,6 +956,198 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+// ---------------------------------------------------------------- value-model validation
+
+/** Ordinary least squares through a set of log-log points: the size curve, refit on any subset. */
+function ols(points: Array<[number, number]>): { alpha: number; beta: number } {
+  const n = points.length;
+  let sx = 0;
+  let sy = 0;
+  for (const [x, y] of points) {
+    sx += x;
+    sy += y;
+  }
+  const mx = sx / n;
+  const my = sy / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (const [x, y] of points) {
+    sxy += (x - mx) * (y - my);
+    sxx += (x - mx) ** 2;
+  }
+  const beta = sxx === 0 ? 0 : sxy / sxx;
+  return { alpha: my - beta * mx, beta };
+}
+
+/** One cross-validation run of the value model's ratio prediction, as a miss and as a binary label. */
+export interface ValueValidationFold {
+  n: number;
+  mae: number;
+  rmse: number;
+  r2: number;
+  brier: number;
+  auc: number;
+}
+
+/** What the value model's size curve is worth out of sample: k-fold and walk-forward on the comps. */
+export interface ValueValidation {
+  kfold: ValueValidationFold;
+  walk_forward: ValueValidationFold;
+  threshold_log: number;
+  folds: number;
+  wf_min_train: number;
+}
+
+function erf(x: number): number {
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return sign * y;
+}
+const normCdf = (z: number): number => 0.5 * (1 + erf(z / Math.SQRT2));
+
+/**
+ * Out-of-sample runs of the value model's size curve: six-fold cross-validation over the comps in
+ * slug order, and a walk-forward that refits on everything seen so far and predicts the next comp in
+ * listing order. Both report ratio error in log10 units and the binary above-median label's Brier and
+ * AUC, so the curve that sets every implied value carries its own report card on the page.
+ */
+export function validateValue(snapshot: Snapshot, model: ModelConstants = MODEL): ValueValidation {
+  const comps = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd! > 0 && p.tvl_usd > 0 && p.category !== "CEX");
+  const pts = comps.map((p) => [Math.log10(p.tvl_usd), Math.log10(p.mcap_usd! / p.tvl_usd)] as [number, number]);
+  const threshold = Math.log10(medianSorted(pts.map(([, y]) => 10 ** y).sort((a, b) => a - b)));
+  const folds = 6;
+  const foldMetrics = (pairs: Array<{ pred: number; actual: number }>): ValueValidationFold => {
+    const n = pairs.length;
+    let sumAbs = 0;
+    let sumSq = 0;
+    const mean = pairs.reduce((s, p) => s + p.actual, 0) / n;
+    let sst = 0;
+    for (const p of pairs) {
+      sumAbs += Math.abs(p.pred - p.actual);
+      sumSq += (p.pred - p.actual) ** 2;
+      sst += (p.actual - mean) ** 2;
+    }
+    const labeled = pairs.map((p) => ({ p: normCdf((p.pred - threshold) / 0.79), y: p.actual > threshold ? 1 : 0 }));
+    let brier = 0;
+    for (const l of labeled) brier += (l.p - l.y) ** 2;
+    const pos = labeled.filter((l) => l.y === 1).map((l) => l.p);
+    const neg = labeled.filter((l) => l.y === 0).map((l) => l.p);
+    let wins = 0;
+    for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
+    return {
+      n,
+      mae: Number((sumAbs / n).toFixed(4)),
+      rmse: Number(Math.sqrt(sumSq / n).toFixed(4)),
+      r2: sst === 0 ? 0 : Number((1 - sumSq / sst).toFixed(4)),
+      brier: Number((brier / n).toFixed(4)),
+      auc: pos.length && neg.length ? Number((wins / (pos.length * neg.length)).toFixed(4)) : 0.5,
+    };
+  };
+  const kfoldPairs: Array<{ pred: number; actual: number }> = [];
+  for (let f = 0; f < folds; f++) {
+    const train: Array<[number, number]> = [];
+    pts.forEach(([x, y], i) => {
+      if (i % folds !== f) train.push([x, y]);
+    });
+    const { beta, alpha } = ols(train);
+    pts.forEach(([x, y], i) => {
+      if (i % folds === f) kfoldPairs.push({ pred: alpha + beta * x, actual: y });
+    });
+  }
+  const ordered = comps
+    .map((p, i) => ({ p, i }))
+    .sort((a, b) => (a.p.listed_at === b.p.listed_at ? a.i - b.i : a.p.listed_at === null ? 1 : b.p.listed_at === null ? -1 : a.p.listed_at < b.p.listed_at ? -1 : 1));
+  const wfMinTrain = 20;
+  const wfPairs: Array<{ pred: number; actual: number }> = [];
+  for (let t = wfMinTrain; t < ordered.length; t++) {
+    const train: Array<[number, number]> = ordered.slice(0, t).map(({ p }) => [Math.log10(p.tvl_usd), Math.log10(p.mcap_usd! / p.tvl_usd)]);
+    const { beta, alpha } = ols(train);
+    wfPairs.push({ pred: alpha + beta * Math.log10(ordered[t]!.p.tvl_usd), actual: Math.log10(ordered[t]!.p.mcap_usd! / ordered[t]!.p.tvl_usd) });
+  }
+  void model;
+  return {
+    kfold: foldMetrics(kfoldPairs),
+    walk_forward: foldMetrics(wfPairs),
+    threshold_log: Number(threshold.toFixed(4)),
+    folds,
+    wf_min_train: wfMinTrain,
+  };
+}
+
+/** How much the growth and tenure adjustments matter: rows whose rank moves more than ten places without them. */
+export function adjustmentSensitivity(snapshot: Snapshot, fit: CompsFit, board: BoardRow[], model: ModelConstants = MODEL): { growth_moves: number; tenure_moves: number } {
+  const rankOf = new Map(board.map((r) => [r.slug, r.rank]));
+  const variant = (dropGrowth: boolean, dropTenure: boolean): number[] => {
+    const scored = snapshot.protocols
+      .filter(isRankable)
+      .map((p) => {
+        const s = scoreProtocol(p, snapshot.as_of, fit, model);
+        const growthLog = dropGrowth ? 0 : Math.log10(s.growth_mult);
+        const tenureLog = dropTenure ? 0 : Math.log10(s.tenure_mult);
+        const x = Math.log10(p.tvl_usd);
+        const cat = fit.by_category.get(p.category) ?? fit.by_category.get(null)!;
+        return { p, implied: 10 ** (fit.elasticity * x + fit.alpha + cat.gamma + growthLog + tenureLog) };
+      })
+      .sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+    return scored.map((s) => rankOf.get(s.p.slug) ?? 9999);
+  };
+  const countMoved = (ranks: number[]): number => ranks.filter((r, i) => Math.abs(r - (i + 1)) > 10).length;
+  return { growth_moves: countMoved(variant(true, false)), tenure_moves: countMoved(variant(false, true)) };
+}
+
+// ---------------------------------------------------------------- accounting ledger
+
+/** One excluded protocol's reason, in the words the page prints. */
+export interface AccountingExample {
+  name: string;
+  tvl_usd: number;
+  reason: string;
+}
+
+/** The ledger: every protocol counted once, and why the excluded ones are excluded. */
+export interface Accounting {
+  ranked: number;
+  live: number;
+  excluded: number;
+  reasons: Array<{ label: string; n: number }>;
+  examples: AccountingExample[];
+}
+
+/**
+ * The protocol accounting ledger: ranked, live-token, set aside — with the exclusion reasons counted
+ * and the dearest excluded names printed, so a reader can check the board's shape instead of trusting it.
+ */
+export function accounting(snapshot: Snapshot, board: BoardRow[]): Accounting {
+  const ranked = new Set(board.map((r) => r.slug));
+  const reasons = new Map<string, number>();
+  const examples: AccountingExample[] = [];
+  for (const p of snapshot.protocols) {
+    if (ranked.has(p.slug) || !isPreToken(p)) continue;
+    const label =
+      p.category !== null && PLUMBING_CATEGORIES.has(p.category)
+        ? "plumbing for a token that trades"
+        : VERSIONED.test(p.name)
+          ? "versioned pool"
+          : WRAPPED_WORD.test(p.name)
+            ? "wrapped / staked product"
+            : EXCHANGE_PREFIXES.some((e) => p.name.startsWith(`${e} `))
+              ? "exchange-branded"
+              : "other";
+    reasons.set(label, (reasons.get(label) ?? 0) + 1);
+    examples.push({ name: p.name, tvl_usd: p.tvl_usd, reason: label });
+  }
+  examples.sort((a, b) => b.tvl_usd - a.tvl_usd);
+  return {
+    ranked: board.length,
+    live: snapshot.protocols.filter((p) => !isPreToken(p)).length,
+    excluded: examples.length,
+    reasons: [...reasons.entries()].sort((a, b) => b[1] - a[1]).map(([label, n]) => ({ label, n })),
+    examples: examples.slice(0, 6),
+  };
+}
+
 // ---------------------------------------------------------------- farming economics
 
 /** The stated assumptions behind every farming number on the board: a model is only as honest as its inputs. */
@@ -1050,6 +1242,11 @@ export interface RadarData {
   /** The stated economics assumptions and the dearest rows to farm per hour worked. */
   econ: typeof ECON;
   dearest_farm: Array<{ slug: string; name: string; cost_per_hour: number; cost_total: number }>;
+  /** The value model's own out-of-sample report card, and how much its adjustments move the board. */
+  value_validation: ValueValidation;
+  sensitivity: { growth_moves: number; tenure_moves: number };
+  /** The protocol accounting ledger: every protocol counted once, exclusions with reasons. */
+  accounting: Accounting;
   rows: BoardRow[];
   live: LiveRow[];
 }
@@ -1091,6 +1288,9 @@ export function buildRadarData(snapshot: Snapshot, board: BoardRow[], fit: Comps
       .sort((a, b) => b.cost_per_hour - a.cost_per_hour)
       .slice(0, 8)
       .map((r) => ({ slug: r.slug, name: r.name, cost_per_hour: r.cost_per_hour, cost_total: r.cost_total })),
+    value_validation: validateValue(snapshot, model),
+    sensitivity: adjustmentSensitivity(snapshot, fit, board, model),
+    accounting: accounting(snapshot, board),
     rows: board,
     live,
   };
